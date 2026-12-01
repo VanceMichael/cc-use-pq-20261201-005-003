@@ -1,0 +1,17 @@
+{
+  "name": "assistive-equipment-desk",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {"node": ">=22"},
+  "scripts": {
+    "build": "node ./node_modules/typescript/bin/tsc --project tsconfig.json",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "start": "node dist/src/main.js",
+    "accept": "node dist/src/acceptance.js"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.3",
+    "typescript": "5.9.3"
+  }
+}
