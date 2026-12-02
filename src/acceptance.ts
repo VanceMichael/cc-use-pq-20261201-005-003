@@ -61,7 +61,7 @@ async function accept(): Promise<void> {
     name: string,
     data: Record<string, unknown>,
     expectedStatus = 200,
-  ): Promise<BasicResponse> {
+  ): Promise<any> {
     const response = await fetch(base + '/commands/' + name, {
       method: 'POST',
       headers: {...credentials(role), 'Content-Type': 'application/json'},
@@ -143,6 +143,101 @@ async function accept(): Promise<void> {
     const history = await get<{items: {action: string}[]}>('supervisor', '/cases/sample-case/history');
     assert.equal(history.items.filter(row => row.action === 'case-opened').length, 1);
     checks.push({name: 'restart', observed: 'Closed case, recall and the original command receipt survived reopening'});
+
+    // ---- 第 004 题：临时闭站、受影响家庭改约与剩余名额递补 ----
+    now = '2026-10-07T08:00:00.000Z';
+    await command('stock', 'registerAsset', {
+      id: 'walk-1', serial: 'walk-serial-1', kind: 'walker', widthMm: 480, loadKg: 120, features: ['brake'],
+    });
+    await command('stock', 'inspect', {assetId: 'walk-1', assetVersion: 1, passed: true, note: 'Walker checked'});
+    await command('stock', 'registerAsset', {
+      id: 'walk-2', serial: 'walk-serial-2', kind: 'walker', widthMm: 490, loadKg: 120, features: ['brake'],
+    });
+    await command('stock', 'inspect', {assetId: 'walk-2', assetVersion: 1, passed: true, note: 'Second walker checked'});
+    await command('assessor', 'addSlot', {
+      id: 'close-old', specialist: 'assessor', kinds: ['walker'],
+      startsAt: '2026-10-07T09:00:00.000Z', endsAt: '2026-10-07T09:30:00.000Z',
+    });
+    await command('assessor', 'addSlot', {
+      id: 'close-new', specialist: 'assessor', kinds: ['walker'],
+      startsAt: '2026-10-08T09:00:00.000Z', endsAt: '2026-10-08T09:30:00.000Z',
+    });
+    await command('assessor', 'addSlot', {
+      id: 'backfill-slot', specialist: 'assessor', kinds: ['walker'],
+      startsAt: '2026-10-09T09:00:00.000Z', endsAt: '2026-10-09T09:30:00.000Z',
+    });
+    await command('intake', 'openCase', {
+      id: 'close-family',
+      applicant: {reference: 'close-ref-1', contactChannel: 'phone-31', district: 'east-village'},
+      requestedKind: 'walker', priority: 'urgent', targetAt: '2026-10-09T18:00:00.000Z',
+      reachable: [{startsAt: '2026-10-08T00:00:00.000Z', endsAt: '2026-10-08T23:59:59.999Z'}],
+    });
+    await command('assessor', 'assess', {
+      caseId: 'close-family', caseVersion: 1, evidence: 'Walker fit profile',
+      profile: {kind: 'walker', minWidthMm: 450, maxWidthMm: 520, loadKg: 100, requiredFeatures: ['brake']},
+    });
+    await command('intake', 'reserve', {
+      caseId: 'close-family', caseVersion: 2, assetId: 'walk-1', assetVersion: 2,
+      slotId: 'close-old', slotVersion: 1,
+    });
+    await command('intake', 'openCase', {
+      id: 'wait-family',
+      applicant: {reference: 'wait-ref-1', contactChannel: 'phone-32', district: 'east-village'},
+      requestedKind: 'walker', priority: 'routine', targetAt: '2026-10-09T18:00:00.000Z',
+    });
+    await command('assessor', 'assess', {
+      caseId: 'wait-family', caseVersion: 1, evidence: 'Waitlist profile',
+      profile: {kind: 'walker', minWidthMm: 450, maxWidthMm: 520, loadKg: 100, requiredFeatures: ['brake']},
+    });
+    await command('intake', 'joinWaitlist', {
+      id: 'wl-close', caseId: 'wait-family', caseVersion: 2,
+      windows: [{startsAt: '2026-10-09T00:00:00.000Z', endsAt: '2026-10-09T23:59:59.999Z'}],
+    });
+
+    const closure = await command('intake', 'declareClosure', {
+      id: 'close-1', startsAt: '2026-10-07T08:30:00.000Z', endsAt: '2026-10-07T12:00:00.000Z',
+      reason: 'Temporary station closure',
+    });
+    assert.equal(closure.affected[0].caseId, 'close-family');
+
+    await command('intake', 'offerReschedule', {
+      id: 'resched-1', caseId: 'close-family', caseVersion: closure.affected[0].caseVersion,
+      slotId: 'close-new', slotVersion: 1, deadlineAt: '2026-10-07T18:00:00.000Z',
+    });
+    now = '2026-10-07T08:20:00.000Z';
+    const familyCard = await get<{version: number}>('intake', '/cases/close-family');
+    const rescheduled = await command('intake', 'acceptReschedule', {
+      offerId: 'resched-1', offerVersion: 1, caseVersion: familyCard.version,
+    });
+    assert.equal(rescheduled.resolution, 'rescheduled');
+
+    const batch = await command('intake', 'backfillWaitlist', {
+      id: 'bf-close', deadlineAt: '2026-10-07T20:00:00.000Z',
+    });
+    assert.equal(batch.offers.length, 1);
+    assert.equal(batch.offers[0].waitlistId, 'wl-close');
+    assert.equal(batch.offers[0].slotId, 'backfill-slot');
+    now = '2026-10-07T08:25:00.000Z';
+    const waitCard = await get<{version: number}>('intake', '/cases/wait-family');
+    const backfilled = await command('intake', 'acceptBackfill', {
+      offerId: batch.offers[0].offerId, offerVersion: 1, caseVersion: waitCard.version,
+    });
+    assert.equal(backfilled.resolution, 'backfilled');
+
+    const desk = await get<{
+      closureCounts: {rescheduled: number; backfilled: number};
+      contacts: {caseId: string; state: string}[];
+    }>('intake', '/desk');
+    assert.equal(desk.closureCounts.rescheduled, 1);
+    assert.equal(desk.closureCounts.backfilled, 1);
+    assert.ok(desk.contacts.some(row => row.caseId === 'close-family' && row.state === 'rescheduled'));
+    const closureList = await get<{items: {id: string}[]}>('intake', '/closures');
+    assert.equal(closureList.items[0]?.id, 'close-1');
+    checks.push({
+      name: 'closure-reschedule-backfill',
+      observed: 'Closure impact kept the original equipment and order; a deadline-locked reachable backup was accepted as 改约; the freed remaining slot was matched to the registered waitlist household and accepted as 递补',
+    });
+
     process.stdout.write(JSON.stringify({checks}, null, 2) + '\n');
   } finally {
     await close();

@@ -2,6 +2,7 @@ import type {Actor, Asset, CaseRecord, Slot} from './contracts.js';
 import {assertRole, fail} from './contracts.js';
 import type {View} from './state.js';
 import {mismatch} from './station.js';
+import {slotInClosure} from './closure.js';
 
 export interface AppointmentCandidate {
   readonly caseId: string;
@@ -87,7 +88,8 @@ export function previewSchedule(view: View, actor: Actor, at: string, limit: num
   const available = [...view.assets.values()]
     .filter(item => item.station === station && item.status === 'available' && !item.withdrawal);
   const slots = [...view.slots.values()]
-    .filter(item => item.station === station && item.status === 'available' && item.startsAt > at)
+    .filter(item => item.station === station && item.status === 'available' && item.startsAt > at &&
+      !slotInClosure(view, item))
     .sort(slotOrder);
   const plannedAssets = new Set<string>();
   const plannedSlots = new Set<string>();

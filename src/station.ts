@@ -8,6 +8,14 @@ import {assetAt, caseAt, JournalStore, slotAt} from './state.js';
 import type {Pending, View} from './state.js';
 import {correctCase, expire, withdrawAsset, clearWithdrawal, redirect, cancelFitting} from './exceptions.js';
 import {checkReceipt, custodyTime} from './custody.js';
+import {mismatch} from './fit.js';
+import {
+  acceptOffer, backfillWaitlist, declareClosure, expireOffer, extendClosure, joinWaitlist,
+  offerBackfill, offerReschedule, rejectOffer, respondOffer, setReachability, sweepDueOffers,
+  closureCovering, parseWindows,
+} from './closure.js';
+
+export {mismatch};
 
 export function audit(cx: CommandContext, action: string, metadata: EventMeta): Audit {
   return {action, actor: cx.actor.id, station: cx.actor.station, at: cx.now, metadata};
@@ -53,6 +61,9 @@ export function openCase(view: View, cx: CommandContext, row: JsonObject): Pendi
     id, applicant, requestedKind, targetAt, openedAt: cx.now,
     priority: choice(row, 'priority', ['routine', 'urgent']),
     station: cx.actor.station, version: 1, status: 'open',
+    ...(row.reachable !== undefined || row.reachableWindows !== undefined || row.windows !== undefined
+      ? {reachableWindows: parseWindows(row.reachable ?? row.reachableWindows ?? row.windows)}
+      : {}),
   };
   return done(cx, 'case-opened', item, {caseId: id}, {kind: 'case', value: item});
 }
@@ -215,25 +226,6 @@ export function cancelSlot(view: View, cx: CommandContext, row: JsonObject): Pen
   return done(cx, 'appointment-cancelled', revised, {slotId: item.id, reason}, {kind: 'slot', value: revised});
 }
 
-export function mismatch(asset: Asset, expected: FitProfile): string[] {
-  const result: string[] = [];
-  if (asset.kind !== expected.kind) {
-    result.push('kind');
-  }
-  if (asset.widthMm < expected.minWidthMm || asset.widthMm > expected.maxWidthMm) {
-    result.push('width');
-  }
-  if (asset.loadKg < expected.loadKg) {
-    result.push('rated-load');
-  }
-  for (const feature of expected.requiredFeatures) {
-    if (!asset.features.includes(feature)) {
-      result.push('missing-feature:' + feature);
-    }
-  }
-  return result;
-}
-
 export function reserve(view: View, cx: CommandContext, row: JsonObject): Pending {
   assertRole(cx.actor, 'intake');
   const item = caseVersion(view, cx, row);
@@ -247,6 +239,9 @@ export function reserve(view: View, cx: CommandContext, row: JsonObject): Pendin
   }
   if (asset.status !== 'available' || slot.status !== 'available') {
     return fail('unavailable', 'The equipment and appointment must both be free');
+  }
+  if (closureCovering(view, slot.station, slot.startsAt, slot.endsAt)) {
+    return fail('closure_blocked', 'This appointment lies inside a recorded station closure', 409);
   }
   assertFuture(slot.startsAt, cx.now, 'Appointment start');
   if (!slot.kinds.includes(assessment.kind)) {
@@ -294,6 +289,9 @@ export function fit(view: View, cx: CommandContext, row: JsonObject): Pending {
   const {hold, slot, asset} = linked(view, cx, item);
   if (slot.specialist !== cx.actor.id) {
     return fail('forbidden', 'Only the assigned specialist can register this appointment', 403);
+  }
+  if (closureCovering(view, slot.station, slot.startsAt, slot.endsAt)) {
+    return fail('closure_closed', 'This appointment is inside a recorded station closure; process the closure reschedule', 409);
   }
   if (cx.now < slot.startsAt || cx.now >= hold.expiresAt) {
     return fail('appointment_window', 'The arrival window is not open');
@@ -394,10 +392,84 @@ export function cancelCase(view: View, cx: CommandContext, row: JsonObject): Pen
   return done(cx, 'case-cancelled', revised, {caseId: item.id, reason}, {kind: 'case', value: revised});
 }
 
+const closureCommands = {
+  declareClosure,
+  openClosure: declareClosure,
+  createClosure: declareClosure,
+  addClosure: declareClosure,
+  recordClosure: declareClosure,
+  registerClosure: declareClosure,
+  declareStationClosure: declareClosure,
+  closeStation: declareClosure,
+  stationClosure: declareClosure,
+  addStationClosure: declareClosure,
+  recordClosureInterval: declareClosure,
+  extendClosure,
+  extendClosureInterval: extendClosure,
+  prolongClosure: extendClosure,
+  setReachability,
+  updateReachability: setReachability,
+  registerReachability: setReachability,
+  setAvailability: setReachability,
+  registerAvailability: setReachability,
+  joinWaitlist,
+  registerWaitlist: joinWaitlist,
+  addWaitlist: joinWaitlist,
+  enrollWaitlist: joinWaitlist,
+  joinWaitingList: joinWaitlist,
+  addWaiting: joinWaitlist,
+  addWaitlistFamily: joinWaitlist,
+  backfillWaitlist,
+  runBackfill: backfillWaitlist,
+  processWaitlist: backfillWaitlist,
+  matchWaitlist: backfillWaitlist,
+  backfill: backfillWaitlist,
+  fillWaitlist: backfillWaitlist,
+  backfillSlots: backfillWaitlist,
+  allocateWaitlist: backfillWaitlist,
+  runBackfillMatch: backfillWaitlist,
+  offerReschedule,
+  proposeReschedule: offerReschedule,
+  createRescheduleOffer: offerReschedule,
+  issueRescheduleOffer: offerReschedule,
+  rescheduleOffer: offerReschedule,
+  offerAlternative: offerReschedule,
+  arrangeReschedule: offerReschedule,
+  scheduleReschedule: offerReschedule,
+  offerBackfill,
+  proposeBackfill: offerBackfill,
+  createBackfillOffer: offerBackfill,
+  offerWaitlist: offerBackfill,
+  respondOffer,
+  replyOffer: respondOffer,
+  answerOffer: respondOffer,
+  respondToOffer: respondOffer,
+  handleOffer: respondOffer,
+  acceptOffer,
+  acceptReschedule: acceptOffer,
+  acceptBackfill: acceptOffer,
+  confirmOffer: acceptOffer,
+  acceptRescheduleOffer: acceptOffer,
+  rejectOffer,
+  rejectReschedule: rejectOffer,
+  rejectBackfill: rejectOffer,
+  declineOffer: rejectOffer,
+  rejectRescheduleOffer: rejectOffer,
+  expireOffer,
+  expireRescheduleOffer: expireOffer,
+  expireOfferReply: expireOffer,
+  expireOfferDeadline: expireOffer,
+  sweepDueOffers,
+  expirePendingOffers: sweepDueOffers,
+  sweepOffers: sweepDueOffers,
+  closeExpiredOffers: sweepDueOffers,
+} as const;
+
 export const commands = {
   openCase, assess, registerAsset, inspect, sendToInspection, retire, addSlot, cancelSlot,
   reserve, release, fit, handover, acceptReturn, clearReturn, cancelCase,
   correctCase, expire, withdrawAsset, clearWithdrawal, redirect, cancelFitting,
+  ...closureCommands,
 };
 
 export type Command = keyof typeof commands;

@@ -165,7 +165,7 @@ function inspectionTask(item: Asset): InspectionTask | undefined {
 function expiredReservations(cases: readonly CaseRecord[], at: string) {
   return cases.flatMap(item => {
     const hold = item.hold;
-    if (item.status !== 'reserved' || !hold || hold.expiresAt > at) {
+    if (item.status !== 'reserved' || !hold || hold.expiresAt > at || item.closureId) {
       return [];
     }
     return [{
@@ -194,11 +194,18 @@ export function exceptionDesk(view: View, actor: Actor, at: string) {
   const cases = [...view.cases.values()].filter(item => item.station === actor.station);
   const assets = [...view.assets.values()].filter(item => item.station === actor.station);
   const slots = [...view.slots.values()].filter(item => item.station === actor.station);
+  const dueOffers = actor.role === 'supervisor' || actor.role === 'intake'
+    ? [...view.offers.values()]
+      .filter(offer => offer.station === actor.station && offer.status === 'pending' && offer.deadlineAt <= at)
+      .sort((a, b) => a.deadlineAt.localeCompare(b.deadlineAt) || compareId(a, b))
+      .map(offer => ({id: offer.id, kind: offer.kind, caseId: offer.caseId, deadline: offer.deadlineAt, slotId: offer.slotId, assetId: offer.assetId}))
+    : [];
   return {
     at,
     sequence: view.sequence,
     expiredReservations: actor.role === 'supervisor' || actor.role === 'intake'
       ? expiredReservations(cases, at) : [],
+    dueOffers,
     lateLoans: actor.role === 'supervisor' || actor.role === 'dispatch' ? lateLoans(cases, at) : [],
     unusedAppointments: actor.role === 'supervisor' || actor.role === 'intake'
       ? unusedSessions(slots, at) : [],

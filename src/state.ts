@@ -1,7 +1,7 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname} from 'node:path';
-import type {Actor, Asset, Audit, CaseRecord, ChangeSet, Result, Slot} from './contracts.js';
+import type {Actor, Asset, Audit, CaseRecord, ChangeSet, ClosureRecord, OfferRecord, Result, Slot, WaitlistEntry} from './contracts.js';
 import {DeskError, fail, present} from './contracts.js';
 
 export interface View {
@@ -9,6 +9,9 @@ export interface View {
   readonly cases: ReadonlyMap<string, CaseRecord>;
   readonly assets: ReadonlyMap<string, Asset>;
   readonly slots: ReadonlyMap<string, Slot>;
+  readonly closures: ReadonlyMap<string, ClosureRecord>;
+  readonly offers: ReadonlyMap<string, OfferRecord>;
+  readonly waitlist: ReadonlyMap<string, WaitlistEntry>;
   readonly audits: readonly TraceEntry[];
 }
 
@@ -34,8 +37,8 @@ interface Journal {
   readonly entries: readonly Commit[];
 }
 
-export interface Pending extends ChangeSet {
-  readonly result: Result;
+export interface Pending<TResult extends Result = Result> extends ChangeSet {
+  readonly result: TResult;
 }
 
 function canonical(value: unknown): string {
@@ -66,7 +69,10 @@ function receiptKey(actor: Actor, key: string): string {
 }
 
 function empty(): View {
-  return {sequence: 0, cases: new Map(), assets: new Map(), slots: new Map(), audits: []};
+  return {
+    sequence: 0, cases: new Map(), assets: new Map(), slots: new Map(),
+    closures: new Map(), offers: new Map(), waitlist: new Map(), audits: [],
+  };
 }
 
 function advanced<T extends {id: string; version: number}>(
@@ -116,6 +122,14 @@ function validateLinks(view: View): void {
   for (const asset of view.assets.values()) {
     if (asset.caseId) {
       const item = view.cases.get(asset.caseId);
+      const offerLocked = [...view.offers.values()].some(offer =>
+        offer.status === 'pending' && offer.assetId === asset.id && offer.caseId === asset.caseId);
+      if (offerLocked) {
+        if (asset.status !== 'held') {
+          throw new Error('Offer-locked asset is not held: ' + asset.id);
+        }
+        continue;
+      }
       if (item?.hold?.assetId !== asset.id || item.status === 'closed') {
         throw new Error('Asset points to an inactive case: ' + asset.id);
       }
@@ -127,19 +141,77 @@ function validateLinks(view: View): void {
     if (slot.status === 'held' && (!slot.caseId || view.cases.get(slot.caseId)?.hold?.slotId !== slot.id)) {
       throw new Error('Reserved appointment has no active allocation: ' + slot.id);
     }
+    if (slot.status === 'offered') {
+      const offer = slot.offerId ? view.offers.get(slot.offerId) : undefined;
+      if (!offer || offer.status !== 'pending' || offer.slotId !== slot.id || slot.caseId !== offer.caseId) {
+        throw new Error('Offered appointment has no active offer lock: ' + slot.id);
+      }
+    }
     if ((slot.status === 'available' || slot.status === 'cancelled') && slot.caseId) {
       throw new Error('Free appointment carries an allocation: ' + slot.id);
+    }
+  }
+  for (const offer of view.offers.values()) {
+    const item = view.cases.get(offer.caseId);
+    const slot = view.slots.get(offer.slotId);
+    const asset = view.assets.get(offer.assetId);
+    if (!item || item.station !== offer.station || !slot || !asset) {
+      throw new Error('Offer references a missing record: ' + offer.id);
+    }
+    if (offer.status === 'pending') {
+      if (item.pendingOfferId !== offer.id) {
+        throw new Error('Case does not point at its pending offer: ' + item.id);
+      }
+      if (slot.status !== 'offered' || slot.offerId !== offer.id) {
+        throw new Error('Pending offer slot is not locked: ' + offer.id);
+      }
+    } else if (offer.status === 'accepted') {
+      if (item.status !== 'reserved' || item.hold?.slotId !== offer.slotId || item.hold?.assetId !== offer.assetId) {
+        throw new Error('Accepted offer did not become the case allocation: ' + offer.id);
+      }
+      if (slot.status !== 'held') {
+        throw new Error('Accepted offer slot is not held: ' + offer.id);
+      }
+    } else if (slot.status === 'offered' && slot.offerId === offer.id) {
+      throw new Error('Settled offer still locks its slot: ' + offer.id);
+    }
+    if (offer.waitlistId) {
+      const entry = view.waitlist.get(offer.waitlistId);
+      if (!entry || entry.caseId !== offer.caseId || entry.station !== offer.station) {
+        throw new Error('Offer waitlist link is broken: ' + offer.id);
+      }
+      if (offer.status === 'pending' && entry.status !== 'offered') {
+        throw new Error('Pending backfill offer has no offered waitlist entry: ' + offer.id);
+      }
+      if (offer.status === 'accepted' && entry.status !== 'fulfilled') {
+        throw new Error('Accepted backfill offer did not fulfil the waitlist entry: ' + offer.id);
+      }
+    }
+  }
+  for (const entry of view.waitlist.values()) {
+    const item = view.cases.get(entry.caseId);
+    if (!item || item.station !== entry.station) {
+      throw new Error('Waitlist entry references a missing case: ' + entry.id);
+    }
+    if (entry.status === 'offered') {
+      const offer = entry.offerId ? view.offers.get(entry.offerId) : undefined;
+      if (!offer || offer.status !== 'pending' || offer.kind !== 'backfill') {
+        throw new Error('Waitlist entry is offered without a pending backfill offer: ' + entry.id);
+      }
     }
   }
 }
 
 function apply(view: View, entry: Commit): View {
-  if (entry.sequence !== view.sequence + 1 || !entry.changes.length || !entry.audits.length) {
+  if (entry.sequence !== view.sequence + 1 || !entry.audits.length) {
     throw new Error('Missing or out-of-order journal entry');
   }
   const cases = new Map(view.cases);
   const assets = new Map(view.assets);
   const slots = new Map(view.slots);
+  const closures = new Map(view.closures);
+  const offers = new Map(view.offers);
+  const waitlist = new Map(view.waitlist);
   for (const change of entry.changes) {
     switch (change.kind) {
       case 'case':
@@ -151,12 +223,21 @@ function apply(view: View, entry: Commit): View {
       case 'slot':
         advanced(slots, change.value);
         break;
+      case 'closure':
+        advanced(closures, change.value);
+        break;
+      case 'offer':
+        advanced(offers, change.value);
+        break;
+      case 'waitlist':
+        advanced(waitlist, change.value);
+        break;
       default:
         throw new Error('Unsupported journal record type');
     }
   }
   const audits = [...view.audits, ...entry.audits.map(audit => ({...audit, sequence: entry.sequence}))];
-  const next = {sequence: entry.sequence, cases, assets, slots, audits};
+  const next: View = {sequence: entry.sequence, cases, assets, slots, closures, offers, waitlist, audits};
   validateLinks(next);
   return next;
 }

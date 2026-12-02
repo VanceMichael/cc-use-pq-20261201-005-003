@@ -18,7 +18,103 @@ export type AssetStatus =
   | 'inspection'
   | 'maintenance'
   | 'retired';
-export type SlotStatus = 'available' | 'held' | 'used' | 'cancelled';
+export type SlotStatus = 'available' | 'held' | 'used' | 'cancelled' | 'offered';
+
+/**
+ * A family-registered reachable interval. A proposed appointment is reachable
+ * when the whole slot sits inside at least one registered window; an empty
+ * list means the family has not restricted the time (staff confirmed by phone).
+ */
+export interface ReachWindow {
+  readonly startsAt: string;
+  readonly endsAt: string;
+}
+
+export interface ClosureExtension {
+  readonly endsAt: string;
+  readonly at: string;
+  readonly by: string;
+  readonly reason: string;
+}
+
+export interface ClosureRecord {
+  readonly id: string;
+  readonly station: string;
+  readonly startsAt: string;
+  readonly endsAt: string;
+  readonly reason: string;
+  readonly declaredBy: string;
+  readonly declaredAt: string;
+  readonly version: number;
+  readonly extensions: readonly ClosureExtension[];
+}
+
+export type OfferKind = 'reschedule' | 'backfill';
+export type OfferStatus = 'pending' | 'accepted' | 'rejected' | 'expired' | 'voided';
+export type OfferResolution = 'rescheduled' | 'backfilled' | 'released' | 'expired' | 'voided';
+
+/**
+ * A time-bound promise of one asset plus one appointment slot. A pending offer
+ * locks both resources so the same pair can never be promised to another
+ * family. Reschedule offers keep the family's original asset (already held by
+ * the case); backfill offers lock a previously free asset at issue time.
+ */
+export interface OfferRecord {
+  readonly id: string;
+  readonly station: string;
+  readonly kind: OfferKind;
+  readonly status: OfferStatus;
+  readonly caseId: string;
+  readonly waitlistId?: string;
+  readonly closureId?: string;
+  readonly assetId: string;
+  readonly slotId: string;
+  readonly assetVersion: number;
+  readonly slotVersion: number;
+  readonly assessmentRevision: number;
+  /** Original booking order (reschedule) or waitlist registration order (backfill). */
+  readonly orderRank: number;
+  readonly deadlineAt: string;
+  readonly createdAt: string;
+  readonly createdBy: string;
+  readonly respondedAt?: string;
+  readonly decidedBy?: string;
+  readonly resolution?: OfferResolution;
+  readonly reason?: string;
+  /** The closure-blocked appointment being replaced by a reschedule offer. */
+  readonly originalSlotId?: string;
+  readonly version: number;
+}
+
+export type WaitlistStatus = 'waiting' | 'offered' | 'fulfilled' | 'withdrawn';
+
+export interface WaitlistEntry {
+  readonly id: string;
+  readonly station: string;
+  readonly caseId: string;
+  /** Monotonic registration order within the station. */
+  readonly orderSeq: number;
+  readonly registeredAt: string;
+  readonly registeredBy: string;
+  readonly windows: readonly ReachWindow[];
+  readonly status: WaitlistStatus;
+  readonly version: number;
+  readonly offerId?: string;
+  readonly lastOfferId?: string;
+  readonly resolvedAt?: string;
+  readonly resolution?: 'backfilled' | 'withdrawn';
+  readonly note?: string;
+}
+
+export type SettlementType = 'original' | 'reschedule' | 'backfill';
+
+export interface Settlement {
+  readonly type: Exclude<SettlementType, 'original'>;
+  readonly at: string;
+  readonly offerId: string;
+  readonly closureId?: string;
+  readonly waitlistId?: string;
+}
 
 export interface Actor {
   readonly id: string;
@@ -100,6 +196,18 @@ export interface CaseRecord {
   readonly returnReceipt?: ReturnReceipt;
   readonly closedAt?: string;
   readonly closeReason?: string;
+  /** Reachable time windows registered by the family. */
+  readonly reachableWindows?: readonly ReachWindow[];
+  /** Closure that currently blocks this case's original appointment. */
+  readonly closureId?: string;
+  /** Original appointment/booking order rank captured when closure hits. */
+  readonly orderSeq?: number;
+  /** Order retained after the original asset became unusable. */
+  readonly preservedOrder?: number;
+  /** The one pending reschedule/backfill offer for this case, if any. */
+  readonly pendingOfferId?: string;
+  /** How the current allocation was finally settled. */
+  readonly settlement?: Settlement;
 }
 
 export interface Asset {
@@ -129,6 +237,10 @@ export interface Slot {
   readonly version: number;
   readonly status: SlotStatus;
   readonly caseId?: string;
+  /** Pending offer that holds this appointment as its proposed backup slot. */
+  readonly offerId?: string;
+  /** Closure interval that overlaps this appointment (marker kept after release). */
+  readonly closureId?: string;
 }
 
 export interface EventMeta {
@@ -136,6 +248,9 @@ export interface EventMeta {
   readonly assetId?: string;
   readonly slotId?: string;
   readonly reason?: string;
+  readonly closureId?: string;
+  readonly offerId?: string;
+  readonly waitlistId?: string;
 }
 
 export interface Audit {
@@ -149,7 +264,10 @@ export interface Audit {
 export type Change =
   | {readonly kind: 'case'; readonly value: CaseRecord}
   | {readonly kind: 'asset'; readonly value: Asset}
-  | {readonly kind: 'slot'; readonly value: Slot};
+  | {readonly kind: 'slot'; readonly value: Slot}
+  | {readonly kind: 'closure'; readonly value: ClosureRecord}
+  | {readonly kind: 'offer'; readonly value: OfferRecord}
+  | {readonly kind: 'waitlist'; readonly value: WaitlistEntry};
 
 export interface ChangeSet {
   readonly changes: readonly Change[];

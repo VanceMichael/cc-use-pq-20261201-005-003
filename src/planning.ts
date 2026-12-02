@@ -1,6 +1,7 @@
 import type {Actor, Asset, CaseRecord, EquipmentKind, Slot} from './contracts.js';
 import {assertRole, fail} from './contracts.js';
 import {mismatch} from './station.js';
+import {closureCovering} from './closure.js';
 import type {View} from './state.js';
 import {caseAt} from './state.js';
 
@@ -90,6 +91,8 @@ export function candidatePlans(view: View, actor: Actor, id: string, at: string,
       countIssue(appointmentIssues, slot.status);
     } else if (slot.startsAt <= at) {
       countIssue(appointmentIssues, 'already-started');
+    } else if (closureCovering(view, slot.station, slot.startsAt, slot.endsAt)) {
+      countIssue(appointmentIssues, 'closure');
     } else if (slot.endsAt > item.targetAt) {
       countIssue(appointmentIssues, 'after-target');
     } else if (!slot.kinds.includes(assessment.kind)) {
@@ -137,40 +140,55 @@ export interface WorkCard {
   readonly nextAction: string;
   readonly deadline: string;
   readonly overdue: boolean;
+  readonly closureId?: string;
+  readonly offerId?: string;
+  readonly offerDeadlineAt?: string;
 }
 
-function workCard(item: CaseRecord, at: string): WorkCard {
+function workCard(item: CaseRecord, at: string, offerDeadlineAt?: string): WorkCard {
   const status = item.status;
   let deadline = item.targetAt;
   let nextAction: string;
-  switch (status) {
-    case 'open':
-      nextAction = 'assess';
-      break;
-    case 'assessed':
-      nextAction = 'find-equipment-and-appointment';
-      break;
-    case 'reserved':
-      nextAction = 'record-fitting-or-release';
-      deadline = item.hold?.expiresAt ?? deadline;
-      break;
-    case 'fitting':
-      nextAction = 'record-handover';
-      break;
-    case 'on-loan':
-      nextAction = 'receive-equipment';
-      deadline = item.handover?.dueAt ?? deadline;
-      break;
-    case 'returning':
-      nextAction = 'check-return';
-      break;
-    default:
-      nextAction = 'none';
+  if (item.closureId && status === 'reserved') {
+    nextAction = item.pendingOfferId ? 'closure-offer-awaiting-reply' : 'arrange-closure-reschedule';
+    if (offerDeadlineAt) {
+      deadline = offerDeadlineAt;
+    } else if (item.hold) {
+      deadline = item.hold.expiresAt;
+    }
+  } else {
+    switch (status) {
+      case 'open':
+        nextAction = 'assess';
+        break;
+      case 'assessed':
+        nextAction = 'find-equipment-and-appointment';
+        break;
+      case 'reserved':
+        nextAction = 'record-fitting-or-release';
+        deadline = item.hold?.expiresAt ?? deadline;
+        break;
+      case 'fitting':
+        nextAction = 'record-handover';
+        break;
+      case 'on-loan':
+        nextAction = 'receive-equipment';
+        deadline = item.handover?.dueAt ?? deadline;
+        break;
+      case 'returning':
+        nextAction = 'check-return';
+        break;
+      default:
+        nextAction = 'none';
+    }
   }
   return {
     id: item.id, status, priority: item.priority, targetAt: item.targetAt,
     kind: item.requestedKind, openedAt: item.openedAt, version: item.version,
     nextAction, deadline, overdue: nextAction !== 'none' && deadline <= at,
+    ...(item.closureId ? {closureId: item.closureId} : {}),
+    ...(item.pendingOfferId ? {offerId: item.pendingOfferId} : {}),
+    ...(offerDeadlineAt ? {offerDeadlineAt} : {}),
   };
 }
 
@@ -186,7 +204,10 @@ export function workQueue(view: View, actor: Actor, at: string): WorkCard[] {
   const statuses = byRole[actor.role];
   return [...view.cases.values()]
     .filter(item => item.station === actor.station && statuses.includes(item.status))
-    .map(item => workCard(item, at))
+    .map(item => {
+      const offer = item.pendingOfferId ? view.offers.get(item.pendingOfferId) : undefined;
+      return workCard(item, at, offer?.status === 'pending' ? offer.deadlineAt : undefined);
+    })
     .sort((left, right) =>
       Number(right.overdue) - Number(left.overdue) ||
       Number(right.priority === 'urgent') - Number(left.priority === 'urgent') ||
@@ -198,9 +219,10 @@ export function workQueue(view: View, actor: Actor, at: string): WorkCard[] {
 export function caseDetail(view: View, actor: Actor, id: string, at: string) {
   const item = caseAt(view, id, actor);
   const {reference, contactChannel, district} = item.applicant;
-  const contact = actor.role === 'intake' || actor.role === 'dispatch';
+  const contact = actor.role === 'intake' || actor.role === 'dispatch' || actor.role === 'supervisor';
+  const activeOffer = item.pendingOfferId ? view.offers.get(item.pendingOfferId) : undefined;
   return {
-    ...workCard(item, at),
+    ...workCard(item, at, activeOffer?.status === 'pending' ? activeOffer.deadlineAt : undefined),
     applicant: contact ? {reference, contactChannel, district} : {reference, district},
     assessment: item.assessment,
     hold: item.hold,
@@ -209,6 +231,13 @@ export function caseDetail(view: View, actor: Actor, id: string, at: string) {
     returnReceipt: item.returnReceipt,
     closedAt: item.closedAt,
     closeReason: item.closeReason,
+    reachableWindows: item.reachableWindows ?? [],
+    closureId: item.closureId,
+    orderSeq: item.orderSeq,
+    preservedOrder: item.preservedOrder,
+    pendingOfferId: item.pendingOfferId,
+    activeOffer: activeOffer ?? undefined,
+    settlement: item.settlement,
   };
 }
 
@@ -237,6 +266,7 @@ export function stationCalendar(view: View, actor: Actor, from: string, until: s
     .map(item => ({
       id: item.id, startsAt: item.startsAt, endsAt: item.endsAt, specialist: item.specialist,
       kinds: item.kinds, status: item.status, caseId: item.caseId, version: item.version,
+      offerId: item.offerId, closureId: item.closureId,
     }));
 }
 

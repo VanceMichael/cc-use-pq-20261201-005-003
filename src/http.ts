@@ -9,6 +9,9 @@ import type {JournalStore} from './state.js';
 import {allocationWorklist, assetHistory, exceptionDesk, stationActivity} from './reporting.js';
 import {inventoryCapacity, previewSchedule} from './schedule.js';
 import {custodyDesk, receiptLookup} from './custody.js';
+import {
+  backfillPreview, closureDesk, closureDetail, listClosures, listOffers, listWaitlist,
+} from './closure.js';
 
 interface StaffEntry {
   readonly hash: Buffer;
@@ -136,7 +139,70 @@ function singleParameter(url: URL, field: string): string | undefined {
 function getRoute(store: JournalStore, actor: Actor, url: URL, now: string): unknown {
   const view = store.read();
   if (url.pathname === '/desk') {
-    return {station: actor.station, asOf: now, sequence: view.sequence, items: workQueue(view, actor, now)};
+    const items = workQueue(view, actor, now);
+    if (actor.role === 'intake' || actor.role === 'supervisor') {
+      const closure = closureDesk(view, actor, now);
+      return {
+        station: actor.station, asOf: now, sequence: view.sequence, items,
+        closure,
+        closures: closure.closures,
+        contacts: closure.contacts,
+        offers: closure.offers,
+        pendingOffers: closure.pendingOffers,
+        dueOffers: closure.dueOffers,
+        waitlist: closure.waitlist,
+        reopenableSlots: closure.reopenableSlots,
+        settlements: closure.settlements,
+        closureCounts: closure.counts,
+      };
+    }
+    return {station: actor.station, asOf: now, sequence: view.sequence, items};
+  }
+  if (url.pathname === '/closures' || url.pathname === '/closure') {
+    return listClosures(view, actor);
+  }
+  if (url.pathname === '/closures/desk' || url.pathname === '/closure/desk' ||
+    url.pathname === '/closure-desk' || url.pathname === '/reschedule-desk' ||
+    url.pathname === '/reschedule' || url.pathname === '/backfill-desk') {
+    return closureDesk(view, actor, now);
+  }
+  const closureTarget = /^\/closures\/([^/]+)$/.exec(url.pathname)?.[1] ??
+    /^\/closure\/([^/]+)$/.exec(url.pathname)?.[1];
+  if (closureTarget) {
+    const id = key({id: closureTarget}, 'id');
+    return closureDetail(view, actor, id);
+  }
+  if (url.pathname === '/offers' || url.pathname === '/reschedule-offers') {
+    const status = singleParameter(url, 'status') ?? undefined;
+    const kind = singleParameter(url, 'kind') ?? undefined;
+    return listOffers(view, actor, status, kind);
+  }
+  const offerTarget = /^\/offers\/([^/]+)$/.exec(url.pathname)?.[1];
+  if (offerTarget) {
+    const id = key({id: offerTarget}, 'id');
+    const offer = view.offers.get(id);
+    if (!offer || offer.station !== actor.station) {
+      return fail('not_found', 'Offer was not found at this station', 404);
+    }
+    return {sequence: view.sequence, offer};
+  }
+  if (url.pathname === '/waitlist' || url.pathname === '/waiting-list') {
+    return listWaitlist(view, actor, now);
+  }
+  if (url.pathname === '/waitlist/plan' || url.pathname === '/waitlist/preview' ||
+    url.pathname === '/backfill/preview' || url.pathname === '/backfill/plan') {
+    const limit = Number(singleParameter(url, 'limit') ?? '20');
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      return fail('invalid_limit', 'Match limit must be between 1 and 100', 400);
+    }
+    return backfillPreview(view, actor, now, limit);
+  }
+  if (url.pathname === '/backfill') {
+    const limit = Number(singleParameter(url, 'limit') ?? '20');
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      return fail('invalid_limit', 'Match limit must be between 1 and 100', 400);
+    }
+    return backfillPreview(view, actor, now, limit);
   }
   if (url.pathname === '/stock') {
     return {station: actor.station, sequence: view.sequence, items: stationInventory(view, actor)};

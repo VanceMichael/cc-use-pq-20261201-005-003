@@ -1,7 +1,8 @@
-import type {Asset, CaseRecord, Change, CommandContext, EventMeta, JsonObject, Slot} from './contracts.js';
+import type {Asset, Audit, CaseRecord, Change, CommandContext, EventMeta, JsonObject, Slot} from './contracts.js';
 import {assertFuture, assertRole, assertVersion, choice, fail, instant, integer, key, present, text} from './contracts.js';
 import {assetAt, caseAt, slotAt} from './state.js';
 import type {Pending, View} from './state.js';
+import {closureCovering, effectsForAssetWithdrawal, expireCasePendingOffer} from './closure.js';
 
 function current<T extends {version: number}>(item: T, row: JsonObject, field: string): T {
   assertVersion(item, integer(row, field, 1, Number.MAX_SAFE_INTEGER));
@@ -22,9 +23,11 @@ function result(
   };
 }
 
-function appointmentAfterRelease(slot: Slot, at: string): Slot {
+function appointmentAfterRelease(slot: Slot, at: string, view?: View): Slot {
+  const covered = view ? closureCovering(view, slot.station, slot.startsAt, slot.endsAt) : undefined;
+  const unusable = at >= slot.startsAt || slot.closureId !== undefined || covered !== undefined;
   return {
-    ...slot, version: slot.version + 1, status: at >= slot.startsAt ? 'cancelled' : 'available',
+    ...slot, version: slot.version + 1, status: unusable ? 'cancelled' : 'available',
     caseId: undefined,
   };
 }
@@ -35,16 +38,23 @@ function releaseRecords(view: View, item: CaseRecord, cx: CommandContext): Chang
   const slot = slotAt(view, hold.slotId, cx.actor);
   return [
     {kind: 'asset', value: {...asset, version: asset.version + 1, status: 'available', caseId: undefined}},
-    {kind: 'slot', value: appointmentAfterRelease(slot, cx.now)},
+    {kind: 'slot', value: appointmentAfterRelease(slot, cx.now, view)},
   ];
 }
 
 export function expire(view: View, cx: CommandContext, row: JsonObject): Pending {
   assertRole(cx.actor, 'intake', 'supervisor');
   const item = current(caseAt(view, key(row, 'caseId'), cx.actor), row, 'caseVersion');
+  if (item.pendingOfferId) {
+    // Closure reschedule / backfill offers have their own reply deadline.
+    return expireCasePendingOffer(view, cx, item);
+  }
   const hold = item.hold;
   if (item.status !== 'reserved' || !hold || cx.now < hold.expiresAt) {
     return fail('expiry_not_due', 'The applicant can still use this reservation');
+  }
+  if (item.closureId) {
+    return fail('closure_reschedule_pending', 'This appointment is handled by the closure reschedule workflow');
   }
   const revised: CaseRecord = {
     ...item, version: item.version + 1, status: 'assessed', hold: undefined,
@@ -106,30 +116,67 @@ export function withdrawAsset(view: View, cx: CommandContext, row: JsonObject): 
     requestedBy: cx.actor.id,
   };
   const attached = item.caseId ? caseAt(view, item.caseId, cx.actor) : undefined;
+  const changes: Change[] = [];
+  const audits: Audit[] = [];
+
+  // Void any pending offer that promised this asset. For a closure family whose
+  // case still holds the asset as its original allocation, the detachment
+  // revision below clears the offer pointer; otherwise the offer settlement
+  // emits the case and waitlist updates itself.
+  const offerEffects = effectsForAssetWithdrawal(view, cx, item.id, withdrawal.code);
+  changes.push(...offerEffects.changes);
+  audits.push(...offerEffects.audits);
+
   let status: Asset['status'] = 'maintenance';
   let caseId: string | undefined;
-  const changes: Change[] = [];
   if (attached && (attached.status === 'on-loan' || attached.status === 'returning')) {
+    // A loan already in custody keeps its link while the notice is open.
     status = item.status;
     caseId = attached.id;
-  } else if (attached) {
+  } else if (attached && attached.hold?.assetId === item.id) {
     const hold = present(attached.hold, 'Allocation');
     const slot = slotAt(view, hold.slotId, cx.actor);
-    changes.push({kind: 'case', value: {
-      ...attached, status: 'assessed', version: attached.version + 1,
-      hold: undefined, fitting: undefined,
-    }});
+    const closureFamily = Boolean(attached.closureId);
+    const preservedOrder = attached.orderSeq ?? attached.preservedOrder;
+    const detached: CaseRecord = {
+      ...attached,
+      version: attached.version + 1,
+      status: 'assessed',
+      hold: undefined,
+      fitting: undefined,
+      pendingOfferId: undefined,
+      ...(closureFamily
+        ? {closureId: attached.closureId, orderSeq: attached.orderSeq, preservedOrder}
+        : {}),
+    };
+    changes.push({kind: 'case', value: detached});
     if (slot.status === 'held') {
-      changes.push({kind: 'slot', value: appointmentAfterRelease(slot, cx.now)});
+      changes.push({kind: 'slot', value: appointmentAfterRelease(slot, cx.now, view)});
     }
+  } else if (attached && attached.status === 'fitting' && attached.fitting) {
+    // A recorded but undelivered fitting keeps its evidence; the allocation is
+    // undone and the appointment slot stays consumed (used).
+    changes.push({kind: 'case', value: {
+      ...attached, version: attached.version + 1, status: 'assessed',
+      hold: undefined, fitting: undefined, pendingOfferId: undefined,
+    }});
   }
+
   const revised: Asset = {
     ...item, version: item.version + 1, status, withdrawal, caseId, availableSince: undefined,
   };
   changes.push({kind: 'asset', value: revised});
-  return result(cx, 'asset-withdrawn', revised, {
-    caseId: attached?.id, assetId: item.id, slotId: attached?.hold?.slotId, reason: withdrawal.code,
-  }, changes);
+  const mainAudit: Audit = {
+    action: 'asset-withdrawn', actor: cx.actor.id, at: cx.now, station: cx.actor.station,
+    metadata: {
+      caseId: attached?.id, assetId: item.id, slotId: attached?.hold?.slotId, reason: withdrawal.code,
+    },
+  };
+  return {
+    result: {id: revised.id, version: revised.version, status: revised.status},
+    changes,
+    audits: [...audits, mainAudit],
+  };
 }
 
 export function clearWithdrawal(view: View, cx: CommandContext, row: JsonObject): Pending {
